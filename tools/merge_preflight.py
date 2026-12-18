@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away.
+# Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away.
 """Check a branch before starting work on it, and again before merging it.
 
 Worktree isolation is per-task. It stops two agents sharing a *checkout*; it does
@@ -135,11 +135,27 @@ def reviewed_overlaps(body: str | None) -> set[int]:
     return numbers
 
 
+_OWN_PR_REF = re.compile(r"refs/pull/(\d+)/")
+
+
+def own_pr_number() -> int | None:
+    """The pull request this run belongs to, from CI's `GITHUB_REF` (`refs/pull/98/merge`).
+
+    The head *name* is not always available — a push event carries no
+    `GITHUB_HEAD_REF` — and CI then passes `--branch HEAD`, which matches no pull
+    request, so the run listed its own PR as an overlap of itself (repo-standards #98).
+    """
+    match = _OWN_PR_REF.search(os.environ.get("GITHUB_REF", ""))
+    return int(match.group(1)) if match else None
+
+
 def remote_overlaps(
     root: Path, branch: str, files: set[str]
 ) -> tuple[list[tuple[int, str, list[str]]], str, set[int]]:
     """Open Forgejo PRs touching any of `files`. Returns (overlaps, note, reviewed),
-    where `reviewed` holds the PR numbers this branch's own open PR acknowledges."""
+    where `reviewed` holds the PR numbers this branch's own open PR acknowledges.
+    The run's own PR is identified by head name, by `GITHUB_REF` and by the
+    checked-out commit."""
     token = os.environ.get("FORGEJO_TOKEN")
     repo = _forgejo_repo(root)
     if not token or not repo:
@@ -148,13 +164,21 @@ def remote_overlaps(
 
     overlaps: list[tuple[int, str, list[str]]] = []
     reviewed: set[int] = set()
+    own = own_pr_number()
+    # A re-run or dispatch checks out the pull request's head commit, so the commit
+    # itself identifies the run's own PR when neither ref does (repo-standards #98).
+    code, out = _git(root, "rev-parse", "HEAD")
+    own_sha = out.strip() if code == 0 else ""
     try:
         for pr in _forgejo_pages(api, f"/repos/{repo}/pulls?state=open", token):
             head = (pr.get("head") or {}).get("ref", "?")
-            if head == branch:
+            own_pr = pr.get("number") == own or (
+                bool(own_sha) and (pr.get("head") or {}).get("sha") == own_sha
+            )
+            if own_pr or head == branch:
                 reviewed |= reviewed_overlaps(pr.get("body"))
             # Own PR, or one stacked on this branch: already coordinated with it.
-            if branch in (head, (pr.get("base") or {}).get("ref")):
+            if own_pr or branch in (head, (pr.get("base") or {}).get("ref")):
                 continue
             touched = {
                 f.get("filename")

@@ -1,4 +1,4 @@
-<!-- Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away. -->
+<!-- Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away. -->
 
 # builder-primary
 
@@ -89,6 +89,11 @@ risks and claims requiring verification.
 - preserve `evidence.json`;
 - run `git diff --check`;
 - record waivers explicitly.
+
+## Infrastructure discovery
+
+Before an operation that touches a host, path or deployed service, read and follow
+`docs/process/infrastructure-discovery.md`. It is the single canonical text and is not restated here.
 
 ## Repository-local instructions
 

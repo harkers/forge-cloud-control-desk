@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away.
+# Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away.
 """Canonical producer registry: which command satisfies which control.
 
 A *producer* is the command that runs a control and writes its raw report. This
@@ -19,11 +19,15 @@ with the remediation a consumer receives when their profile requires it and
 they have not declared a producer. These are roles where the command is
 repository-specific by nature:
 
-- `tests`, `lint`, `markdown_lint`, `link_check` depend on the repository's own
-  toolchain;
+- `tests` and `lint` depend on the repository's own toolchain;
 - `policy_validation` validates that repository's policy artifacts, which no
   central command can know;
 - `container_scan` needs an image reference the repository must name.
+
+`markdown_lint` and `link_check` were consumer-supplied until 2026-12-02. No
+documentation repository had a command for either, so none could pass. They now
+have one shipped, offline, standard-library producer pair, `tools/doc_checks.py`,
+delivered as a managed file to every repository on the `documentation` baseline.
 
 Adding a control to a profile without adding it here, or to
 `SHIPPED_PRODUCERS`, is the defect the registry exists to prevent, and
@@ -50,6 +54,19 @@ SHIPPED_PRODUCERS: dict[str, str] = {
     "sbom": 'syft dir:. -o cyclonedx-json="{artifact}"',
     "vulnerability_scan": 'grype dir:. -o json --file "{artifact}"',
     "infrastructure_scan": 'trivy config --format json --output "{artifact}" .',
+    # Offline, standard-library documentation checks (tools/doc_checks.py, a managed
+    # file for the documentation baseline). `-I` keeps the repository's own modules
+    # off the import path. External links are listed, never fetched.
+    "markdown_lint": 'python3 -I tools/doc_checks.py markdown-lint --output "{artifact}"',
+    "link_check": 'python3 -I tools/doc_checks.py link-check --output "{artifact}"',
+}
+
+#: control -> managed file a shipped producer runs besides its binary. The sync
+#: must deliver it to every repository whose baseline requires the control
+#: (tests/test_producers.py checks the manifest does).
+SHIPPED_SCRIPTS: dict[str, str] = {
+    "markdown_lint": "tools/doc_checks.py",
+    "link_check": "tools/doc_checks.py",
 }
 
 #: control name -> remediation shown when a profile requires the control and no
@@ -61,14 +78,6 @@ CONSUMER_SUPPLIED: dict[str, str] = {
     ),
     "lint": (
         'declare assurance.producers.lint in .repo-standards.yml, e.g. "ruff check ."'
-    ),
-    "markdown_lint": (
-        "declare assurance.producers.markdown_lint in .repo-standards.yml, e.g. "
-        "\"markdownlint-cli2 '**/*.md'\""
-    ),
-    "link_check": (
-        "declare assurance.producers.link_check in .repo-standards.yml, e.g. "
-        '"lychee --no-progress ."'
     ),
     "policy_validation": (
         "declare assurance.producers.policy_validation in .repo-standards.yml "
@@ -116,6 +125,51 @@ def tool_for(control: str) -> str | None:
     return SHIPPED_TOOLS.get(control)
 
 
+def _declared(source: object) -> dict[str, str]:
+    """The usable declarations in a producers mapping: non-empty string commands only."""
+    if not isinstance(source, dict):
+        return {}
+    return {k: v for k, v in source.items() if isinstance(v, str) and v.strip()}
+
+
+def readiness(
+    baseline: object,
+    repo_config: dict | None = None,
+    producers: dict[str, str] | None = None,
+) -> dict:
+    """What verification on `baseline` will lack: a pure answer from this registry.
+
+    `baseline` is the assurance baseline the verify workflow will read (None when
+    none is declared); `repo_config` is the parsed `.repo-standards.yml`, whose
+    `assurance.producers` are declarations; `producers` are further declarations
+    that will be written alongside them (sync/targets.yml for a generated config).
+
+    The required controls are resolved exactly as the gate resolves them
+    (`tools.assurance.resolve(baseline)`, as `assemble_results.profile_producers`
+    does: `assurance.controls` overrides are not consulted there, so they are not
+    here), and a control is missing when `producer_for` finds no command for it.
+    Returns `baseline`, `baseline_problem` (None, "missing" or "unknown"),
+    `missing` (control -> remediation) and `ready`.
+    """
+    from tools.assurance import BASELINE_PROFILES, resolve
+
+    if baseline is None or baseline == "":
+        return {"baseline": None, "baseline_problem": "missing", "missing": {}, "ready": False}
+    if not isinstance(baseline, str) or baseline not in BASELINE_PROFILES:
+        return {"baseline": baseline, "baseline_problem": "unknown", "missing": {}, "ready": False}
+    assurance = (repo_config or {}).get("assurance") if isinstance(repo_config, dict) else None
+    declared = {
+        **_declared((assurance or {}).get("producers") if isinstance(assurance, dict) else None),
+        **_declared(producers),
+    }
+    missing = {
+        name: remediation_for(name)
+        for name, block in resolve(baseline)["controls"].items()
+        if block["requirement"] == "REQUIRED" and producer_for(name, repo_declared=declared) is None
+    }
+    return {"baseline": baseline, "baseline_problem": None, "missing": missing, "ready": not missing}
+
+
 def remediation_for(control: str) -> str:
     """How to unblock `control`.
 
@@ -132,6 +186,12 @@ def remediation_for(control: str) -> str:
     producer" for a control that already had one (found while adopting rs#77).
     """
     tool = SHIPPED_TOOLS.get(control)
+    script = SHIPPED_SCRIPTS.get(control)
+    if tool is not None and script is not None:
+        return (
+            f"install {tool!r} and sync {script!r} (a repo-standards managed file), the "
+            f"shipped producer for {control!r} (command: {SHIPPED_PRODUCERS[control]})"
+        )
     if tool is not None:
         return (
             f"install {tool!r}, the shipped producer for {control!r} "

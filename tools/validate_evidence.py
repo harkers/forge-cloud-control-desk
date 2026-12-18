@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away.
+# Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away.
 """Validate Verification Evidence Packets against the canonical schema."""
 
 from __future__ import annotations
@@ -51,6 +51,22 @@ def validate_packet(
     return structural + semantic_errors(packet)
 
 
+def _grype_db_invalid(block: dict[str, Any]) -> str | None:
+    db = block.get("database")
+    if not isinstance(db, dict):
+        return None
+    if db.get("valid") is False:
+        return "database.valid is false"
+    if db.get("stale") is True:
+        return "database.stale is true"
+    if db.get("fresh") is False:
+        return "database.fresh is false"
+    status = db.get("status")
+    if status is not None and status != "READY":
+        return f"database.status is {status!r}"
+    return None
+
+
 def semantic_errors(packet: dict[str, Any]) -> list[str]:
     """Checks the JSON Schema cannot express.
 
@@ -66,6 +82,7 @@ def semantic_errors(packet: dict[str, Any]) -> list[str]:
             f"(known: {sorted(KNOWN_SCHEMA_VERSIONS)}) — refusing rather than guessing"
         )
 
+    top_db = packet.get("vulnerability_db")
     for control_id, block in (packet.get("controls") or {}).items():
         if not isinstance(block, dict):
             continue
@@ -77,6 +94,15 @@ def semantic_errors(packet: dict[str, Any]) -> list[str]:
                         f"{control_id}: status {status} but no {field} — a result that "
                         "cannot name the tool that produced it is invalid"
                     )
+        if status in {"PASS", "WARN"}:
+            db_reason = _grype_db_invalid(block)
+            if db_reason is None and control_id == "RS-SEC-003" and isinstance(top_db, dict):
+                db_reason = _grype_db_invalid({"database": top_db})
+            if db_reason is not None:
+                errors.append(
+                    f"{control_id}: status {status} with invalid or stale vulnerability "
+                    f"database ({db_reason})"
+                )
         if status == "NOT_APPLICABLE" and not (block.get("notes") or "").strip():
             errors.append(
                 f"{control_id}: NOT_APPLICABLE with no notes — a control silent about "
@@ -109,6 +135,15 @@ def overall_status(packet: dict[str, Any], today: date | None = None) -> str:
         exception_active = _exception_active(block.get("exception"), today)
 
         if status == "BLOCKED" and requirement != "NOT_APPLICABLE":
+            return "BLOCKED_TOOLING"
+        if requirement != "NOT_APPLICABLE" and _grype_db_invalid(block) is not None:
+            return "BLOCKED_TOOLING"
+        if (
+            control_id == "RS-SEC-003"
+            and requirement != "NOT_APPLICABLE"
+            and isinstance(packet.get("vulnerability_db"), dict)
+            and _grype_db_invalid({"database": packet["vulnerability_db"]}) is not None
+        ):
             return "BLOCKED_TOOLING"
 
         for finding in block.get("findings", []) or []:
@@ -152,6 +187,11 @@ def main(argv: list[str] | None = None) -> int:
             "commit it names; evidence from one commit says nothing about another"
         ),
     )
+    parser.add_argument(
+        "--expect-repository",
+        default=None,
+        help="Require the packet to name this repository (owner/name).",
+    )
     args = parser.parse_args(argv)
 
     failures = 0
@@ -162,6 +202,11 @@ def main(argv: list[str] | None = None) -> int:
             errors.append(
                 f"commit {packet.get('commit')!r} does not match expected "
                 f"{args.expect_commit!r} — evidence is valid only for the commit it names"
+            )
+        if args.expect_repository and packet.get("repository") != args.expect_repository:
+            errors.append(
+                f"repository {packet.get('repository')!r} does not match expected "
+                f"{args.expect_repository!r}"
             )
         for error in errors:
             print(f"INVALID {path}: {error}", file=sys.stderr)
