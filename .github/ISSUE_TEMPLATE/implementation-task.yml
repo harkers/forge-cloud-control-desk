@@ -1,4 +1,4 @@
-# Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away.
+# Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away.
 name: Implementation Task
 description: Bounded implementation work derived from an approved spec and plan
 title: "[Task] "
@@ -68,7 +68,7 @@ body:
       options:
         - label: Independent testing is defined.
           required: true
-        - label: Independent review is required.
+        - label: Self-review of the final head is required.
           required: true
         - label: Evidence verification is required.
           required: true

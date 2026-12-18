@@ -1,4 +1,4 @@
-<!-- Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away. -->
+<!-- Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away. -->
 
 # Issue Standard
 
@@ -130,6 +130,56 @@ regression evidence. If an unresolved issue could not be raised, the field reads
 16. Unresolved `P1` prevents `PR_READY` and `DONE` unless an explicit repository-authorised waiver is represented in evidence.
 17. `P2` is tracked and normally scheduled before unrelated discretionary feature work; `P3` is backlog work by default.
 18. A known blocking defect prevents `DONE`; the work is `BLOCKED`, `FAILED` or `REQUIRES_REMEDIATION` until it is remediated and re-verified.
+19. Every genuine outstanding product requirement, deferred feature, known defect, technical limitation and outstanding validation activity has exactly one open issue here. A requirement that exists only in a PRD, roadmap, assessment, plan, brief or conversation is not tracked and MUST be filed.
+20. An open issue records a requirement; it never authorises implementation. Coding starts only from an issue whose specification and plan are approved.
+21. State a requirement's class, its dependencies and its measurable acceptance criteria in the issue body, never as a lifecycle label.
+22. Reconcile the backlog when onboarding a repository, when a PRD or roadmap materially changes, when work reveals a missing requirement, and before reporting that no eligible work remains.
+23. An empty backlog is not evidence that the product is complete.
+
+## Product backlog
+
+Forgejo is the authoritative product backlog for every managed repository. Nothing below adds a gate,
+a schedule or a second task store: it says where a requirement is recorded, how it is classified and
+when it is closed.
+
+### Recording
+
+- **One issue per requirement.** Filing is idempotent by root cause (rule 14): update the existing
+  open issue rather than filing a second one, and do not fragment one requirement across several
+  issues. Split only along a real delivery boundary, and link the parts.
+- **Recorded is not authorised.** An issue states what is wanted and why. Implementation begins only
+  from an issue whose specification and plan are approved (rule 2). Creating an issue never starts
+  work and never authorises an agent to start it.
+- **Decisions live in their issue.** Record an unresolved product decision in the issue it affects,
+  with the question, the options and what depends on the answer. Do not leave it outside the backlog
+  and do not settle it silently.
+- **Dependencies are explicit.** Name them in the body as `Depends on: #N` / `Blocks: #N`. An issue
+  with an unmet dependency is not implementation-ready.
+
+### Backlog classes
+
+Classify in the issue body. Lifecycle is never a label: a label classifies, it never carries state
+(`standards/labels.md`).
+
+| Class | Recorded as | Starts when |
+|---|---|---|
+| Implementation-ready | `type:task` with an approved specification, plan and measurable acceptance criteria | its dependencies are met |
+| Investigation | `type:investigation` (time-boxed: `type:spike`) stating the question, the method and the decision it feeds | always |
+| Human validation | `type:investigation` with the `[Investigation][Validation]` subtype, stating what a person must do and the evidence that closes it | always |
+| Blocked | any type, with `State: BLOCKED`, the blocker and the unblock condition in the body | the blocker is cleared |
+| Owner decision | `needs:decision`, or `type:adr` where a decision record is the deliverable | the owner decides |
+| Future enhancement | `type:feature`, marked deferred | it is selected for implementation |
+| Defect | `type:bug` with exactly one `priority:*` | per the fix-first order in `standards/behavioral-policy.md` |
+
+### Closing and deferral
+
+- Close an issue when its acceptance criteria are satisfied **and** its delivery verification is
+  complete (the merge and CI evidence required by `standards/delivery-governance.md`). A merged change
+  with an unmet criterion stays open.
+- Deferred work stays visible: keep the issue open with its class and `State: DEFERRED`. Deferral
+  never blocks unrelated eligible work, and it is never a reason to close an unmet requirement.
+- An empty backlog is not completion. Judge product completion against the product's own definition
+  of done and success criteria, with evidence — never against the issue count.
 
 ## Naming
 

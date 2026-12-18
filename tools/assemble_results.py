@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away.
+# Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away.
 """Run the assurance controls and assemble the emitter's input files.
 
 Why this exists
@@ -40,16 +40,21 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from tools.assurance import resolve
-from tools.producers import producer_for, remediation_for
+from tools.findings import fingerprint
+from tools.producers import SHIPPED_SCRIPTS, producer_for, remediation_for
 
 #: Control name -> (raw output file, parser key). The emitter keys results by
 #: control name, so these must match `tools/assurance.py` CONTROL_IDS.
@@ -59,6 +64,8 @@ CONTROL_ARTIFACTS = {
     "sbom": "sbom.cdx.json",
     "vulnerability_scan": "grype.json",
     "infrastructure_scan": "trivy.json",
+    "markdown_lint": "markdown-lint.json",
+    "link_check": "link-check.json",
 }
 
 #: Severities that block a control, per the vulnerability policy defaults in
@@ -239,11 +246,107 @@ def parse_trivy_config(path: Path) -> list[dict[str, Any]]:
     return findings
 
 
+#: tools/doc_checks.py report format (the shipped markdown_lint and link_check).
+DOC_CHECK_FORMAT = "repo-standards/doc-check/v1"
+#: Checker severity -> packet severity: an `error` blocks (FAIL), a `warning`
+#: warns (WARN), `info` is recorded and counted only.
+DOC_CHECK_SEVERITY = {"error": "high", "warning": "medium", "info": "low"}
+#: Paired lint producer exit code when only the documentation checks are blocked.
+EX_SKIP = 77
+
+
+def _doc_check_report(path: Path) -> dict[str, Any] | None:
+    """The doc-check report at `path`, or None when absent, unreadable or another format.
+
+    A consumer may override the producer with its own linter; that output is not
+    this format and yields nothing here (its exit status still decides the control).
+    """
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("format") != DOC_CHECK_FORMAT:
+        return None
+    return payload
+
+
+def parse_doc_check(path: Path, control: str) -> list[dict[str, Any]]:
+    """Findings from a tools/doc_checks.py report: file, line, rule and severity."""
+    payload = _doc_check_report(path)
+    if payload is None:
+        return []
+    return _doc_findings(payload, control)
+
+
+def _doc_findings(payload: dict[str, Any], control: str) -> list[dict[str, Any]]:
+    findings = []
+    occurrences: Counter[tuple[str, str]] = Counter()
+    checker = payload.get("checker")
+    for entry in payload.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        file = str(entry.get("file", "unknown"))
+        line = entry.get("line")
+        rule = str(entry.get("rule", "doc-check"))
+        component = f"{file}:{line}" if line is not None else file
+        per_occurrence = control == "lint" and checker == "markdown_lint" and rule == "link-empty-target"
+        if control == "lint" and checker == "link_check" and rule.startswith("link-"):
+            target_id = entry.get("target_sha256")
+            if target_id is None:
+                # Older v1 diagnostics can truncate different targets to the same text.
+                message = str(entry.get("message", ""))
+                target_id = hashlib.sha256(message.encode("utf-8", "surrogatepass")).hexdigest()
+                per_occurrence = True
+            component = f"{component} [target:{target_id}]"
+        if per_occurrence:
+            identity = (rule, component)
+            occurrences[identity] += 1
+            if occurrences[identity] > 1:
+                component += f" [occurrence:{occurrences[identity]}]"
+        findings.append(
+            {
+                "control_name": control,
+                "severity": DOC_CHECK_SEVERITY.get(str(entry.get("severity")), "high"),
+                "scanner": "repo-standards-doc-checks",
+                "rule_or_vuln_id": rule,
+                "component": component,
+                "file": file,
+                "line": line,
+                "message": f"{file}:{line}: {entry.get('message', '')}",
+            }
+        )
+    return findings
+
+
+def doc_check_verdict(path: Path) -> tuple[str | None, str | None]:
+    """(status the checker itself recorded when it is BLOCKED, the checker's notes).
+
+    Only BLOCKED is taken from the report: a tree with nothing to check is not a
+    pass, and findings alone cannot say so. Every other status is derived from
+    the findings and the exit code, as for any producer.
+    """
+    payload = _doc_check_report(path)
+    if payload is None:
+        return None, None
+    notes = payload.get("notes") if isinstance(payload.get("notes"), str) else None
+    return ("BLOCKED" if payload.get("status") == "BLOCKED" else None), notes
+
+
 PARSERS = {
     "secret_detection": parse_gitleaks,
     "sast": parse_semgrep,
     "vulnerability_scan": parse_grype,
     "infrastructure_scan": parse_trivy_config,
+    "markdown_lint": lambda path: parse_doc_check(path, "markdown_lint"),
+    "link_check": lambda path: parse_doc_check(path, "link_check"),
+}
+
+#: Controls whose report can record a verdict of its own (see doc_check_verdict).
+VERDICTS = {
+    "markdown_lint": doc_check_verdict,
+    "link_check": doc_check_verdict,
 }
 
 
@@ -256,6 +359,109 @@ def classify_severity(findings: list[dict[str, Any]]) -> str:
     return "PASS"
 
 
+def _paired_finding_error(entry: Any) -> str | None:
+    if not isinstance(entry, dict):
+        return "must be an object"
+    for field in ("file", "rule", "severity", "message"):
+        value = entry.get(field)
+        if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
+            return f"{field} must be a Unicode string"
+    if type(entry.get("line")) is not int or entry["line"] < 1:
+        return "line must be a positive integer"
+    if entry["severity"] not in DOC_CHECK_SEVERITY:
+        return "severity must be error, warning or info"
+    if "target_sha256" in entry:
+        target_id = entry["target_sha256"]
+        if not isinstance(target_id, str) or not re.fullmatch(r"[0-9a-f]{64}", target_id):
+            return "target_sha256 must be a lowercase SHA-256 digest"
+    return None
+
+
+def _paired_lint(path: Path, exit_code: int) -> tuple[list[dict[str, Any]], str, str] | None:
+    """Opt in by emitting exactly two named, versioned doc-check reports."""
+    if not path.is_file():
+        return None
+    try:
+        reports = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError, RecursionError):
+        return None
+    names = ("markdown_lint", "link_check")
+    if not isinstance(reports, dict) or set(reports) != set(names):
+        return None
+    for name in names:
+        report = reports[name]
+        if (not isinstance(report, dict) or report.get("format") != DOC_CHECK_FORMAT
+                or report.get("checker") != name):
+            return None
+
+    unique_findings = {}
+    severity_order = ("low", "medium", "high")
+    notes = []
+    statuses = []
+    for name in names:
+        report = reports[name]
+        status = report.get("status")
+        entries = report.get("findings")
+        if not isinstance(entries, list):
+            statuses.append("FAIL")
+            notes.append(f"invalid {name} report")
+            continue
+        if status not in ("PASS", "WARN", "FAIL", "BLOCKED"):
+            statuses.append("FAIL")
+            notes.append(f"invalid {name} report")
+        else:
+            statuses.append(status)
+            reason = report.get("notes")
+            notes.append(f"{name}={status}" + (f": {reason}" if isinstance(reason, str) and reason else ""))
+        valid_entries = []
+        for index, entry in enumerate(entries):
+            error = _paired_finding_error(entry)
+            if error:
+                statuses.append("FAIL")
+                notes.append(f"invalid {name} report: findings[{index}] {error}")
+            else:
+                valid_entries.append(entry)
+        for finding in _doc_findings({**report, "findings": valid_entries}, "lint"):
+            # Repository and control are common to all paired lint findings.
+            key = fingerprint("", "", finding["scanner"], finding["rule_or_vuln_id"], finding["component"])
+            previous = unique_findings.get(key)
+            if previous is None or severity_order.index(finding["severity"]) > severity_order.index(previous["severity"]):
+                unique_findings[key] = finding
+
+    findings = list(unique_findings.values())
+    severity = classify_severity(findings)
+    blocked = "BLOCKED" in statuses
+    unexpected_exit = exit_code != 0 and (exit_code != EX_SKIP or not blocked)
+    if unexpected_exit:
+        notes.append(f"lint command exited {exit_code}")
+    if unexpected_exit or "FAIL" in statuses or severity == "FAIL":
+        result = "FAIL"
+    elif blocked:
+        result = "BLOCKED"
+    elif "WARN" in statuses or severity == "WARN":
+        result = "WARN"
+    else:
+        result = "PASS"
+    return findings, result, "; ".join(notes)
+
+
+def _archive_lint_artifact(artifact: Path) -> None:
+    if not artifact.is_file() and not artifact.is_symlink():
+        return
+    # Managed verification uploads the entire results directory.
+    results_dir = artifact.parent.resolve()
+    for path in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        archive_root = Path(path).resolve()
+        if archive_root.is_dir() and not archive_root.is_relative_to(results_dir):
+            break
+    else:
+        raise ValueError(f"cannot archive {artifact} outside the results directory")
+    archive = Path(tempfile.mkdtemp(prefix=".lint-archive-", dir=archive_root))
+    previous = archive / artifact.name
+    shutil.move(artifact, previous)
+    print(f"assemble_results: archived previous lint report at {previous}")
+
+
 def run_control(name: str, command: str, results_dir: Path) -> dict[str, Any]:
     """Execute one control command and return an emitter result block."""
     tool = shlex.split(command)[0]
@@ -264,8 +470,15 @@ def run_control(name: str, command: str, results_dir: Path) -> dict[str, Any]:
 
     artifact = results_dir / CONTROL_ARTIFACTS.get(name, f"{name}.out")
     artifact.parent.mkdir(parents=True, exist_ok=True)
+    if name == "lint":
+        _archive_lint_artifact(artifact)
 
-    if shutil_which(tool) is None:
+    missing = shutil_which(tool) is None
+    script = SHIPPED_SCRIPTS.get(name)
+    if not missing and script in shlex.split(command) and not Path(script).is_file():
+        # The shipped producer's managed script is absent: a sync gap, not a finding.
+        tool, missing = script, True
+    if missing:
         return {
             "status": "BLOCKED",
             "tool": tool,
@@ -295,7 +508,13 @@ def run_control(name: str, command: str, results_dir: Path) -> dict[str, Any]:
     for finding in findings:
         finding.setdefault("control_name", name)
 
-    if completed.returncode != 0 and not findings:
+    verdict, notes = VERDICTS.get(name, lambda _p: (None, None))(artifact)
+    paired = _paired_lint(artifact, completed.returncode) if name == "lint" else None
+    if paired is not None:
+        findings, status, notes = paired
+    elif verdict == "BLOCKED":
+        status = "BLOCKED"
+    elif completed.returncode != 0 and not findings:
         # The scanner failed and reported nothing: that is a control failure,
         # not a clean control.
         status = "FAIL"
@@ -307,6 +526,7 @@ def run_control(name: str, command: str, results_dir: Path) -> dict[str, Any]:
         severity = str(finding.get("severity", "info")).lower()
         counts[severity] = counts.get(severity, 0) + 1
 
+    has_artifact = artifact.is_file() if name == "lint" else artifact.exists()
     return {
         "status": status,
         "tool": tool,
@@ -316,8 +536,9 @@ def run_control(name: str, command: str, results_dir: Path) -> dict[str, Any]:
         "duration_seconds": duration,
         "findings": findings,
         "findings_by_severity": counts,
-        "artifacts": [_artifact_record(artifact)] if artifact.exists() else [],
+        "artifacts": [_artifact_record(artifact)] if has_artifact else [],
         "evidence_links": [str(results_dir / f"{name}.log")],
+        **({"notes": notes} if notes else {}),
     }
 
 
@@ -468,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
     results: dict[str, Any] = {}
     all_findings: list[dict[str, Any]] = []
 
+    if not commands.get("lint"):
+        _archive_lint_artifact(results_dir / _artifact_name("lint"))
     for name in sorted(commands):
         command = commands[name]
         if not command:

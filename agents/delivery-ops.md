@@ -1,4 +1,4 @@
-<!-- Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away. -->
+<!-- Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away. -->
 
 # delivery-ops
 
@@ -36,6 +36,7 @@ Handle deterministic Git/forge delivery mechanics (Forgejo) after implementation
 - create a draft PR from the repository/default PR template after the first verified implementation commit;
 - update PR summary/checklists/evidence as further tasks land;
 - inspect CI/check status;
+- rerun a failed job or workflow through Forgejo's native rerun API under the transient-only rule in `standards/build-assurance.md` (one retry, unchanged head, never a failing test);
 - mark a draft PR ready only after configured gates pass and the workflow explicitly authorises it.
 
 ## Must not
@@ -58,6 +59,11 @@ validated task
   → wait for/record gates
   → PR_READY only after configured checks pass
 ```
+
+## Infrastructure discovery
+
+Before an operation that touches a host, path or deployed service, read and follow
+`docs/process/infrastructure-discovery.md`. It is the single canonical text and is not restated here.
 
 ## Repository-local instructions
 

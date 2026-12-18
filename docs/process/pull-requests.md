@@ -1,4 +1,4 @@
-<!-- Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away. -->
+<!-- Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away. -->
 
 # Pull Request Standard
 
@@ -27,6 +27,11 @@ first verified commit
 ```
 
 ## Required PR content
+
+The managed template is `.forgejo/PULL_REQUEST_TEMPLATE.md`. Forgejo pre-fills it in the web form
+only: a pull request opened through the API has to copy the `Verification:` block into its body
+itself. A repository that already has its own file at that path keeps it, because sync never
+overwrites a file without the managed marker; delete the local file to take the managed one.
 
 A PR records:
 
@@ -57,7 +62,7 @@ A PR may become ready only when:
 
 ## Merge boundary
 
-`PR_READY` is permission to request/perform final merge according to repository policy; it is not itself a merge instruction. Delivery agents must not infer merge permission solely from a passing review.
+`PR_READY` is permission to request/perform final merge according to repository policy; it is not itself a merge instruction. A passing review alone is not merge permission: the merge conditions, roles and exception classes in `delivery-governance.md` decide, and when they are met the coordinator merges without asking again.
 
 ## Cloud review
 

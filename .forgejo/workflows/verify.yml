@@ -1,4 +1,4 @@
-# Managed by harkers/repo-standards at revision 1443c909. Use .repo-standards.yml overrides instead of editing this header away.
+# Managed by harkers/repo-standards at revision dc663a21. Use .repo-standards.yml overrides instead of editing this header away.
 # Reference verification workflow (template; not run from this repository).
 #
 # Standards: standards/build-assurance.md, standards/security-assurance.md.
@@ -17,7 +17,8 @@ name: Repo Standards Verification
 on:
   pull_request:
   push:
-    branches: [main]
+    # gitea-mq/**: merge-queue branches (main merged with the queued PR). Harmless where no queue runs.
+    branches: [main, "gitea-mq/**"]
   workflow_dispatch:
     inputs:
       profile:
@@ -51,12 +52,20 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ github.event.inputs.profile || 'default' }}"
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     # Standards-sync PRs (zeus-ops) merge automatically, so verifying them only queues work
     # on the single build runner; the repository's own gaps show on the push to main.
-    if: ${{ !startsWith(github.head_ref, 'chore/repo-standards-') }}
+    # The skip applies only when the repository owner opened the PR AND made this push (the sync runs as the
+    # owner): a skipped required check counts as passed, so neither a branch name nor a push by someone else onto
+    # the owner's sync branch may avoid it. Where verify is a required check the sync uses a branch name that is
+    # never skipped (sync/repo-standards-*).
+    if: ${{ !(startsWith(github.head_ref, 'chore/repo-standards-') && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner) }}
     # The `inputs` context is populated for workflow_dispatch ONLY. Resolving
     # the tool names here with a fallback means a push or pull_request run gets
     # the reference defaults rather than empty strings: previously every
@@ -76,6 +85,9 @@ jobs:
       SBOM_TOOL: ${{ inputs.sbom_tool || 'syft' }}
       VULNERABILITY_SCAN_TOOL: ${{ inputs.vulnerability_scan_tool || 'grype' }}
       ISSUE_CREATION: ${{ inputs.issue_creation || 'false' }}
+      # Scanners are pinned here, so their own "is there a newer version" calls are waste.
+      GRYPE_CHECK_FOR_APP_UPDATE: "false"
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -109,7 +121,37 @@ jobs:
           echo "PROFILE=${profile}" >> "$GITHUB_ENV"
           echo "assurance profile: ${profile}"
 
-      # Install the four reference scanners at pinned versions (never
+      # A runner keeps the pinned downloads in a folder mounted read-only into jobs (filled by
+      # repo-standards deploy/ci-kept/kept-setup): scanner archives named by their SHA-256, and
+      # wheels/. Everything read from it is checked against the pin before use, and anything
+      # missing is downloaded as before.
+      - name: Look for the runner's kept scanner archives
+        id: kept
+        run: |
+          set -euo pipefail
+          all=true
+          for digest in \
+            551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
+            a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e \
+            54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860 \
+            46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808 \
+            c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0; do
+            [ -f "/var/cache/ci-kept/verify/${digest}" ] || all=false
+          done
+          echo "scanners=${all}" >> "$GITHUB_OUTPUT"
+          echo "kept scanner archives complete: ${all}"
+
+      # Cache only immutable release archives; the install step checks each digest after restore.
+      - name: Restore pinned scanner archives
+        id: scanner_cache
+        if: ${{ steps.kept.outputs.scanners != 'true' }}
+        uses: https://data.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/scanner-assets
+          key: scanner-assets-v1-linux-amd64-gitleaks-8.30.1-551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb-grype-0.120.0-a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e-syft-1.54.0-54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860-opengrep-1.33.1-46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808-trivy-0.76.1-c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
+
+      # Install the five reference scanners at pinned versions (never
       # `latest`; no unpinned `pip install <pkg>`). Pinned 2026-10-04, each
       # verified to exist via the GitHub releases API / PyPI index:
       #   gitleaks v8.30.1   github.com/gitleaks/gitleaks/releases/tag/v8.30.1
@@ -128,47 +170,95 @@ jobs:
       # runner; the fail-closed check below resolves each tool from the
       # inputs and fails BLOCKED_TOOLING for any tool it cannot find.
       - name: Install reference scanners (pinned versions)
+        id: install_scanners
         run: |
           set -euo pipefail
+          CACHE_DIR="${RUNNER_TEMP}/scanner-assets"
+          prepare_cache_dir() {
+            if [ -L "$CACHE_DIR" ] || [ ! -d "$CACHE_DIR" ]; then
+              rm -rf -- "$CACHE_DIR"
+              mkdir -m 700 "$CACHE_DIR"
+            fi
+          }
+          download_asset() {
+            local digest="$1" path="$2" url="$3"
+            local tmp_path="${path}.part.$$"
+            if [ -L "$path" ] || [ ! -f "$path" ] || ! printf '%s  %s\n' "$digest" "$path" | sha256sum -c - >/dev/null 2>&1; then
+              rm -rf -- "$path" "$tmp_path"
+              local kept="${KEPT_DIR:-/var/cache/ci-kept/verify}/${digest}"
+              if [ -f "$kept" ] && cp -- "$kept" "$tmp_path" \
+                && printf '%s  %s\n' "$digest" "$tmp_path" | sha256sum -c - >/dev/null 2>&1; then
+                echo "kept: ${path##*/} (no download)"
+              else
+                echo "downloading ${url}"
+                rm -rf -- "$tmp_path"
+                if ! curl --retry 3 --retry-all-errors --retry-delay 2 -sSfL -o "$tmp_path" "$url"; then
+                  rm -rf -- "$tmp_path"
+                  return 1
+                fi
+                if ! printf '%s  %s\n' "$digest" "$tmp_path" | sha256sum -c -; then
+                  rm -rf -- "$tmp_path"
+                  return 1
+                fi
+              fi
+              mv -f -- "$tmp_path" "$path"
+            fi
+            printf '%s  %s\n' "$digest" "$path" | sha256sum -c -
+          }
+          prepare_cache_dir
           # gitleaks v8.30.1 — pinned release download (official GitHub release)
-          curl -sSfL --retry 3 --retry-all-errors -o /tmp/gitleaks.tar.gz \
+          download_asset 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$CACHE_DIR/gitleaks.tar.gz" \
             "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -  # vendor gitleaks checksums.txt
-          tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          tar -xzf "$CACHE_DIR/gitleaks.tar.gz" -C /usr/local/bin gitleaks
           # grype v0.120.0 — pinned release download (official GitHub release)
-          curl -sSfL --retry 3 --retry-all-errors -o /tmp/grype.tar.gz \
+          download_asset a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e "$CACHE_DIR/grype.tar.gz" \
             "https://github.com/anchore/grype/releases/download/v0.120.0/grype_0.120.0_linux_amd64.tar.gz"
-          echo "a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e  /tmp/grype.tar.gz" | sha256sum -c -  # vendor grype checksums.txt
-          tar -xzf /tmp/grype.tar.gz -C /usr/local/bin grype
+          tar -xzf "$CACHE_DIR/grype.tar.gz" -C /usr/local/bin grype
           # syft v1.54.0 — pinned release download (official GitHub release)
-          curl -sSfL --retry 3 --retry-all-errors -o /tmp/syft.tar.gz \
+          download_asset 54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860 "$CACHE_DIR/syft.tar.gz" \
             "https://github.com/anchore/syft/releases/download/v1.54.0/syft_1.54.0_linux_amd64.tar.gz"
-          echo "54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860  /tmp/syft.tar.gz" | sha256sum -c -  # vendor syft checksums.txt
-          tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft
+          tar -xzf "$CACHE_DIR/syft.tar.gz" -C /usr/local/bin syft
           # opengrep v1.33.1 — pinned release download (manylinux: glibc; the
           # musllinux build needs the musl loader). Same binary as the verifier.
-          curl -sSfL --retry 3 --retry-all-errors -o /tmp/opengrep \
+          download_asset 46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808 "$CACHE_DIR/opengrep" \
             "https://github.com/opengrep/opengrep/releases/download/v1.33.1/opengrep_manylinux_x86"
-          echo "46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808  /tmp/opengrep" | sha256sum -c -  # GitHub release asset digest
-          install -m 0755 /tmp/opengrep /usr/local/bin/opengrep
+          install -m 0755 "$CACHE_DIR/opengrep" /usr/local/bin/opengrep
           # --break-system-packages: Debian/Ubuntu images mark the system Python
           # externally managed (PEP 668) and ship distro-owned packages without RECORD
           # files (e.g. PyJWT), so pip cannot uninstall them: --ignore-installed installs
-          # over them. PyYAML and jsonschema are pinned here because tools/ imports them
+          # over them. PyYAML and jsonschema are listed because tools/ imports them
           # and non-GitHub runner images do not ship them (without jsonschema the emit
           # step crashes and no packet is written, rs#15). The job container is disposable.
-          # shortcut: transitive deps of jsonschema are unpinned (as in requirements-ci.txt), hash-pin them if the supply-chain baseline asks for it.
-          python3 -m pip install --disable-pip-version-check --break-system-packages --ignore-installed "PyYAML==6.0.2" "jsonschema==4.25.1"
+          # Every wheel, dependencies included, is pinned by hash (x86_64, Python 3.11 to 3.13),
+          # whether it comes from the runner's kept folder or from the index.
+          cat > "${RUNNER_TEMP}/verify-requirements.txt" <<'REQ'
+          PyYAML==6.0.2 --hash=sha256:3ad2a3decf9aaba3d29c8f537ac4b243e36bef957511b4766cb0057d32b0be85 --hash=sha256:80bab7bfc629882493af4aa31a4cfa43a4c57c83813253626916b8c7ada83476 --hash=sha256:70b189594dbe54f75ab3a1acec5f1e3faa7e8cf2f1e08d9b561cb41b845f69d5
+          jsonschema==4.25.1 --hash=sha256:3fba0169e345c7175110351d456342c364814cfcf3b964ba4587f22915230a63
+          attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+          jsonschema-specifications==2025.9.1 --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe
+          referencing==0.37.0 --hash=sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231
+          rpds-py==2026.9.1 --hash=sha256:136a1c3fe4402b7008bc81cb62ee538481795b61a7e83df88dff3b3f02b726ff --hash=sha256:addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab --hash=sha256:7868b85224291c6cb6759f9b5adb9745f486d226f62b16a614dd5a2a5ab2b35b
+          typing_extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+          REQ
+          pip_pinned() {
+            python3 -m pip install --disable-pip-version-check --break-system-packages --ignore-installed \
+              --only-binary=:all: --require-hashes -r "${RUNNER_TEMP}/verify-requirements.txt" "$@"
+          }
+          wheels="${KEPT_DIR:-/var/cache/ci-kept/verify}/wheels"
+          if [ -d "$wheels" ] && pip_pinned --no-index --find-links "$wheels"; then
+            echo "kept: python wheels (no download)"
+          else
+            pip_pinned
+          fi
           # trivy v0.76.1 — pinned release download (official GitHub release).
           # Trivy backs the infrastructure_scan producer for the
           # `infrastructure` profile (rs#77).
-          curl -sSfL --retry 3 --retry-all-errors -o /tmp/trivy.tar.gz \
+          download_asset c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0 "$CACHE_DIR/trivy.tar.gz" \
             "https://github.com/aquasecurity/trivy/releases/download/v0.76.1/trivy_0.76.1_Linux-64bit.tar.gz"
-          echo "c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0  /tmp/trivy.tar.gz" | sha256sum -c -  # vendor trivy checksums.txt
-          tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
+          tar -xzf "$CACHE_DIR/trivy.tar.gz" -C /usr/local/bin trivy
           # No silent success: every reference scanner MUST resolve on PATH
           # and report a version, or this step fails the job.
-          for tool in gitleaks grype syft opengrep; do
+          for tool in gitleaks grype syft opengrep trivy; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "::error::reference scanner missing after install step: ${tool}"
               exit 1
@@ -178,6 +268,14 @@ jobs:
               exit 1
             }
           done
+
+      - name: Save pinned scanner archives
+        if: ${{ always() && steps.install_scanners.outcome == 'success' && steps.kept.outputs.scanners != 'true' }}
+        uses: https://data.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/scanner-assets
+          key: scanner-assets-v1-linux-amd64-gitleaks-8.30.1-551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb-grype-0.120.0-a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e-syft-1.54.0-54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860-opengrep-1.33.1-46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808-trivy-0.76.1-c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
 
       - name: Verify required scanner tooling (fail closed)
         # BLOCKED_TOOLING: a scanner the selected profile needs must exist.
@@ -236,7 +334,69 @@ jobs:
           done
 
       - name: Prepare results directory
-        run: mkdir -p results
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          cat > results/scanner-digests.json <<'JSON'
+          {
+            "gitleaks": {"version": "8.30.1", "sha256": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"},
+            "grype": {"version": "0.120.0", "sha256": "a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e"},
+            "syft": {"version": "1.54.0", "sha256": "54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860"},
+            "opengrep": {"version": "1.33.1", "sha256": "46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808"},
+            "trivy": {"version": "0.76.1", "sha256": "c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0"}
+          }
+          JSON
+
+      # Controlled Grype vulnerability database lifecycle:
+      # Approved source -> Controlled refresh -> SHA-256 & schema validation ->
+      # Versioned cache -> CI consumption with auto-update disabled.
+      # If refresh fails while a hash-verified, schema-compatible cached DB within
+      # the 72h freshness window exists, verification continues with the cached DB
+      # and records the fallback metadata. If no valid fresh DB exists, verification
+      # fails closed as BLOCKED_TOOLING.
+      - name: Check the runner's shared Grype database
+        id: grype_shared
+        if: ${{ (env.PROFILE == 'library' || env.PROFILE == 'service') && env.VULNERABILITY_SCAN_TOOL == 'grype' }}
+        run: |
+          set -euo pipefail
+          # `grype db status` fails on a missing, invalid or too old database; then the
+          # controlled lifecycle below prepares one as before.
+          if [ -s /var/lib/grype-db/6/vulnerability.db ] && GRYPE_DB_CACHE_DIR=/var/lib/grype-db \
+            GRYPE_DB_AUTO_UPDATE=false GRYPE_DB_VALIDATE_AGE=true \
+            GRYPE_DB_MAX_ALLOWED_BUILT_AGE="${GRYPE_DB_MAX_ALLOWED_BUILT_AGE:-72h}" grype db status; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+            echo "kept: Grype vulnerability database (no download)"
+          fi
+
+      - name: Restore cached Grype vulnerability database
+        id: grype_db_cache
+        if: ${{ (env.PROFILE == 'library' || env.PROFILE == 'service') && env.VULNERABILITY_SCAN_TOOL == 'grype' && steps.grype_shared.outputs.fresh != 'true' }}
+        uses: https://data.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/grype-db-cache
+          key: grype-db-v6-linux-amd64-${{ github.run_id }}
+          restore-keys: |
+            grype-db-v6-linux-amd64-
+
+      - name: Prepare and validate Grype vulnerability database
+        id: prepare_grype_db
+        if: ${{ (env.PROFILE == 'library' || env.PROFILE == 'service') && env.VULNERABILITY_SCAN_TOOL == 'grype' && steps.grype_shared.outputs.fresh != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python -m tools.emit_evidence --prepare-grype-db \
+            --grype-cache-dir "${RUNNER_TEMP}/grype-db-cache" \
+            --grype-status-out results/grype-db-status.json \
+            --defer-fail-to-vep
+
+      - name: Save validated Grype vulnerability database
+        if: ${{ always() && steps.prepare_grype_db.outcome == 'success' && steps.prepare_grype_db.outputs.cache_ready == 'true' && steps.grype_db_cache.outputs.cache-matched-key != steps.prepare_grype_db.outputs.cache_key }}
+        uses: https://data.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/grype-db-cache
+          key: ${{ steps.prepare_grype_db.outputs.cache_key }}
 
       # Controls are resolved from the profile, not hardcoded: an
       # `infrastructure` repository runs secret_detection and
@@ -258,24 +418,66 @@ jobs:
       # Consumer-supplied producers (tests, lint, policy_validation, ...) are
       # declared in .repo-standards.yml under `assurance.producers`.
 
-      # grype's vulnerability DB is ~3 GB and peaks at ~3.4 GB of memory to
-      # import, so it is not downloaded per job. Each runner keeps one copy at
-      # /var/lib/grype-db (grype-db-refresh.timer, every 6 h; repo-standards
-      # deploy/grype-db) and mounts it read-only into job containers. When it is
-      # present grype reads it with auto-update off; grype still refuses a DB
-      # older than its max built age (5 days), so a stalled refresh fails closed.
-      # A runner without it falls back to grype's own download.
+      # Which grype DB the scan reads, in order:
+      # 1. The runner's shared copy at /var/lib/grype-db (grype-db-refresh.timer,
+      #    every 6 h; repo-standards deploy/grype-db; mounted read-only; ~3 GB,
+      #    ~3.4 GB of memory to import) when `grype db status` shows it valid and
+      #    built within the max built age (GRYPE_DB_MAX_ALLOWED_BUILT_AGE, default
+      #    72 h, the policy's max_data_age_days: 3). The prepare step is then
+      #    skipped, so nothing is downloaded.
+      # 2. Otherwise the DB the prepare step validated (cache_ready == 'true'): it
+      #    is in grype's default cache, so GRYPE_DB_CACHE_DIR is left alone.
+      # 3. A stale or unreadable shared DB with nothing prepared fails closed:
+      #    grype is pointed at an empty directory with auto-update off, so the
+      #    control cannot PASS and the packet records it.
+      # 4. A runner with neither falls back to grype's own download.
       - name: Run assurance controls and assemble results
+        env:
+          GRYPE_DB_PREPARED: ${{ steps.prepare_grype_db.outputs.cache_ready }}
         run: |
           set -euo pipefail
-          if [ -s /var/lib/grype-db/6/vulnerability.db ]; then
-            export GRYPE_DB_CACHE_DIR=/var/lib/grype-db GRYPE_DB_AUTO_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
-            echo "grype: using the runner's shared vulnerability DB (read-only)"
-            grype db status || echo "grype: shared DB status check failed; the scan will report it"
+          if [ "${GRYPE_DB_PREPARED:-}" = "true" ]; then
+            export GRYPE_DB_AUTO_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
+            echo "grype: using the prepared, validated vulnerability DB (built age limit ${GRYPE_DB_MAX_ALLOWED_BUILT_AGE:-unset})"
+            grype db status || echo "grype: prepared DB status check failed; the scan will report it"
+          elif [ -s /var/lib/grype-db/6/vulnerability.db ]; then
+            export GRYPE_DB_AUTO_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
+            export GRYPE_DB_MAX_ALLOWED_BUILT_AGE="${GRYPE_DB_MAX_ALLOWED_BUILT_AGE:-72h}"
+            shared_status="$(GRYPE_DB_CACHE_DIR=/var/lib/grype-db grype db status -o json 2>/dev/null || :)"
+            if python3 - "${GRYPE_DB_MAX_ALLOWED_BUILT_AGE}" "${shared_status}" <<'PY'
+          import json, re, sys
+          from datetime import datetime, timezone
+          limit, raw = sys.argv[1], sys.argv[2]
+          units = {"h": 3600, "m": 60, "s": 1}
+          parts = re.findall(r"(\d+(?:\.\d+)?)([hms])", limit)
+          if not parts or "".join(n + u for n, u in parts) != limit:
+              sys.exit(f"grype: cannot parse GRYPE_DB_MAX_ALLOWED_BUILT_AGE={limit!r}")
+          max_age = sum(float(n) * units[u] for n, u in parts)
+          try:
+              status = json.loads(raw)
+              built = re.sub(r"(\.\d+)?Z$", "+00:00", status["built"])
+              built_at = datetime.fromisoformat(built).astimezone(timezone.utc)
+          except Exception as exc:
+              sys.exit(f"grype: shared DB status unreadable: {exc}")
+          age = (datetime.now(timezone.utc) - built_at).total_seconds()
+          if status.get("valid") is not True or age > max_age:
+              sys.exit(f"grype: shared DB built {status['built']} ({age / 3600:.1f} h ago, valid={status.get('valid')}) is invalid or older than {limit}")
+          print(f"grype: shared DB built {status['built']} ({age / 3600:.1f} h ago) is within {limit}")
+          PY
+            then
+              export GRYPE_DB_CACHE_DIR=/var/lib/grype-db
+              echo "grype: using the runner's shared vulnerability DB (read-only)"
+            else
+              export GRYPE_DB_CACHE_DIR="${RUNNER_TEMP:-/tmp}/grype-db-blocked-empty"
+              rm -rf "${GRYPE_DB_CACHE_DIR}" && mkdir -p "${GRYPE_DB_CACHE_DIR}"
+              msg="grype: no prepared DB and the runner's shared DB is not fresh; vulnerability scanning is blocked (fail closed)"
+              # Annotate only when the prepare step ran, i.e. this profile scans with grype.
+              if [ -n "${GRYPE_DB_PREPARED:-}" ]; then echo "::error::${msg}"; else echo "${msg}"; fi
+            fi
           else
-            # No shared DB: fetch grype's own, with bounded retries. A transient TLS or network
-            # error here used to fail the scan in about a second. If every attempt fails we
-            # carry on so grype itself fails and the evidence packet records FAIL (fail closed).
+            # No shared DB: use grype's own cache with auto-update disabled.
+            # Explicit retries fetch the DB; the scan must not start another update (rs#147).
+            export GRYPE_DB_CACHE_DIR=/tmp/grype-db GRYPE_DB_AUTO_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
             echo "grype: no shared DB on this runner; fetching grype's own"
             db_ok=0
             for attempt in 1 2 3 4; do
@@ -294,7 +496,7 @@ jobs:
             --out results
 
       - name: Emit verification evidence packet
-        # Packet is bound to the commit under test via --commit ${GITHUB_SHA}.
+        # Packet is bound to the commit under test via --commit ${EVIDENCE_COMMIT}.
         # Contract implemented by tools/emit_evidence.py (Task 9):
         #   --profile     baseline assurance profile name
         #   --repository  owner/name of the repository under test
@@ -304,21 +506,39 @@ jobs:
         #   --results     directory of raw scanner outputs
         #   --findings    normalized findings JSON produced from --results
         #   --out         Verification Evidence Packet to write
+        env:
+          EVIDENCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           python -m tools.emit_evidence \
             --profile "${PROFILE}" \
             --repository "${{ github.repository }}" \
-            --commit "${GITHUB_SHA}" \
+            --commit "${EVIDENCE_COMMIT}" \
             --baseline "${PROFILE}" \
             --results results \
             --findings results/findings.json \
+            --build "${GITHUB_RUN_ID}" \
+            --workflow "${GITHUB_WORKFLOW}" \
+            --runner "${RUNNER_NAME:-ubuntu-latest}" \
             --out evidence.json
 
       - name: Validate packet
+        env:
+          EVIDENCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          python tools/validate_evidence.py evidence.json
+          python tools/validate_evidence.py evidence.json \
+            --expect PASS \
+            --expect-commit "${EVIDENCE_COMMIT}" \
+            --expect-repository "${GITHUB_REPOSITORY}"
+
+      # standards/infrastructure-discovery.md: every discovery record committed under
+      # evidence/infrastructure-discovery/ must be valid. A repository with no records
+      # passes; a task that touches a host requires its record with --require --task.
+      - name: Validate infrastructure discovery records
+        run: |
+          set -euo pipefail
+          python tools/validate_discovery.py --root .
 
       # The packet also goes to the job log for quick reading; the artefact below is the
       # retained, authoritative copy (standards/completion-evidence.md).
@@ -336,7 +556,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: verification-evidence-${{ github.sha }}
+          name: verification-evidence-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             evidence.json
             results/
